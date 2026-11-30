@@ -4,6 +4,7 @@
 #include "compress.h"
 #include "forward.h"
 #include "sha256.h"
+#include "tar-util.h"
 
 typedef enum ImportFlags {
         /* Public Flags (i.e. accessible via D-Bus, must stay stable! */
@@ -41,7 +42,7 @@ typedef enum ImportFlags {
 } ImportFlags;
 
 int import_fork_tar_c(int tree_fd, int userns_fd, PidRef *ret_pid);
-int import_fork_tar_x(int tree_fd, int userns_fd, PidRef *ret_pid);
+int import_fork_tar_x(int tree_fd, int userns_fd, TarFlags flags, PidRef *ret_pid);
 
 int import_mangle_os_tree_fd(int tree_fd, int userns_fd, ImportFlags flags);
 int import_mangle_os_tree(const char *path, int userns_fd, ImportFlags flags);

@@ -306,7 +306,7 @@ static int tar_import_fork_tar(TarImport *i) {
                         return log_error_errno(i->tree_fd, "Failed to open '%s': %m", d);
         }
 
-        i->tar_fd = import_fork_tar_x(i->tree_fd, i->userns_fd, &i->tar_pid);
+        i->tar_fd = import_fork_tar_x(i->tree_fd, i->userns_fd, /* flags= */ 0, &i->tar_pid);
         if (i->tar_fd < 0)
                 return i->tar_fd;
 
