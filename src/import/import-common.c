@@ -70,7 +70,7 @@ static int drain_null_padding(int fd) {
         return 0;
 }
 
-int import_fork_tar_x(int tree_fd, int userns_fd, PidRef *ret_pid) {
+int import_fork_tar_x(int tree_fd, int userns_fd, TarFlags flags, PidRef *ret_pid) {
         int r;
 
         assert(tree_fd >= 0);
@@ -88,9 +88,10 @@ int import_fork_tar_x(int tree_fd, int userns_fd, PidRef *ret_pid) {
         (void) dlopen_libacl(LOG_DEBUG);
 #endif
 
-        TarFlags flags =
-                (userns_fd >= 0 ? TAR_SQUASH_UIDS_ABOVE_64K|TAR_SKIP_DEVICE_NODES : 0) |
-                (mac_selinux_use() ? TAR_SELINUX : 0);
+        if (userns_fd >= 0)
+                flags |= TAR_SQUASH_UIDS_ABOVE_64K|TAR_SKIP_DEVICE_NODES;
+        if (mac_selinux_use())
+                flags |= TAR_SELINUX;
 
         _cleanup_close_pair_ int pipefd[2] = EBADF_PAIR;
         if (pipe2(pipefd, O_CLOEXEC) < 0)

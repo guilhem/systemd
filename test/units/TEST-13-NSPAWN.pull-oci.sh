@@ -52,21 +52,33 @@ cat >/home/testuser/.local/state/machines/ocibasic/sbin/init <<EOF
 cat /etc/waldo
 EOF
 chmod +x /home/testuser/.local/state/machines/ocibasic/sbin/init
+mkdir -p /home/testuser/.local/state/machines/ocibasic/etc/{opaque,late-dir,early-dir,inferred-dir}
+touch /home/testuser/.local/state/machines/ocibasic/etc/{removed,opaque/lower,opaque/sibling,late-dir/lower,early-dir/lower,inferred-dir/lower}
 systemd-dissect --shift /home/testuser/.local/state/machines/ocibasic foreign
 
-run0 -u testuser mkdir -p .local/state/machines/ocilayer/etc
+ocilayer=/home/testuser/.local/state/machines/ocilayer
+run0 -u testuser mkdir -p "$ocilayer"/etc/{opaque,late-dir,early-dir,inferred-dir}
+touch "$ocilayer"/etc/{.wh.removed,opaque/.wh..wh..opq,opaque/.wh.lower,opaque/upper}
+touch "$ocilayer"/etc/{.wh.late,.wh.early,.wh.late-dir,.wh.early-dir,.wh.inferred-dir,.wh.hardlink}
+touch "$ocilayer"/etc/{late-dir/upper,early-dir/upper,inferred-dir/upper}
+echo replacement >"$ocilayer/etc/late"
+echo replacement >"$ocilayer/etc/early"
+ln "$ocilayer/etc/early" "$ocilayer/etc/hardlink"
 
-cat >home/testuser/.local/state/machines/ocilayer/etc/waldo <<EOF
+cat >"$ocilayer/etc/waldo" <<EOF
 luftikus
 EOF
-systemd-dissect --shift /home/testuser/.local/state/machines/ocilayer foreign
 
 loginctl enable-linger testuser
 
 mkdir -p /var/tmp/pull-oci-test
 
 run0 --pipe -u testuser importctl -m --user export-tar --format=gzip ocibasic - >/var/tmp/pull-oci-test/ocibasic.tar.gz
-run0 --pipe -u testuser importctl -m --user export-tar --format=gzip ocilayer - >/var/tmp/pull-oci-test/ocilayer.tar.gz
+# Deliberately place markers both before and after entries they must leave visible.
+tar -C "$ocilayer" --numeric-owner --owner=0 --group=0 --no-recursion -czf /var/tmp/pull-oci-test/ocilayer.tar.gz \
+    etc etc/{waldo,.wh.removed,opaque,opaque/.wh..wh..opq,opaque/.wh.lower,opaque/upper} \
+    etc/{late,.wh.late,.wh.early,early,late-dir,late-dir/upper,.wh.late-dir} \
+    etc/{.wh.early-dir,early-dir,early-dir/upper,.wh.inferred-dir,inferred-dir/upper,.wh.hardlink,hardlink}
 
 OCIBASIC_SHA256="$(sha256sum /var/tmp/pull-oci-test/ocibasic.tar.gz | cut -d' ' -f1)"
 OCIBASIC_SIZE="$(stat -c %s /var/tmp/pull-oci-test/ocibasic.tar.gz)"
@@ -115,6 +127,8 @@ mkdir /var/tmp/pull-oci-test/v2/ocicombo/blobs
 ln -s /var/tmp/pull-oci-test/ocibasic.tar.gz /var/tmp/pull-oci-test/v2/ocicombo/blobs/sha256:"$OCIBASIC_SHA256"
 ln -s /var/tmp/pull-oci-test/ocilayer.tar.gz /var/tmp/pull-oci-test/v2/ocicombo/blobs/sha256:"$OCILAYER_SHA256"
 
+# An unpacked layer left by an earlier importer must not satisfy the new pull.
+run0 -u testuser mkdir ".local/state/machines/.oci-sha256:$OCILAYER_SHA256"
 run0 -u testuser importctl -m --user pull-oci localfile/ocicombo:latest
 
 ls -alR /home/testuser/.local/state/machines/ocicombo.mstack
@@ -122,6 +136,19 @@ ls -alR /home/testuser/.local/state/machines/ocicombo.mstack
 run0 -u testuser systemd-mstack /home/testuser/.local/state/machines/ocicombo.mstack
 systemd-mstack -M --read-only /home/testuser/.local/state/machines/ocicombo.mstack /tmp/ooo
 test "$(cat /tmp/ooo/etc/waldo)" = "luftikus"
+test ! -e /tmp/ooo/etc/removed
+test ! -e /tmp/ooo/etc/.wh.removed
+test ! -e /tmp/ooo/etc/opaque/lower
+test ! -e /tmp/ooo/etc/opaque/sibling
+test ! -e /tmp/ooo/etc/opaque/.wh..wh..opq
+test -f /tmp/ooo/etc/opaque/upper
+test "$(cat /tmp/ooo/etc/late)" = replacement
+test "$(cat /tmp/ooo/etc/early)" = replacement
+test /tmp/ooo/etc/early -ef /tmp/ooo/etc/hardlink
+for dir in late-dir early-dir inferred-dir; do
+    test ! -e "/tmp/ooo/etc/$dir/lower"
+    test -f "/tmp/ooo/etc/$dir/upper"
+done
 systemd-mstack -U /tmp/ooo
 
 ls -alR /home/testuser/.local/state/machines/ocicombo.mstack
@@ -181,7 +208,8 @@ ln -s /var/tmp/pull-oci-test/ocilayer.tar.gz /var/tmp/pull-oci-test/v2/ocidocker
 
 # Remove the layers left over from the ocicombo pull, so that they are actually downloaded again
 run0 -u testuser machinectl --user remove ocicombo
-run0 -u testuser machinectl --user remove .oci-sha256:"$OCIBASIC_SHA256"
+run0 -u testuser machinectl --user remove .oci-v2-sha256:"$OCIBASIC_SHA256"
+run0 -u testuser machinectl --user remove .oci-v2-sha256:"$OCILAYER_SHA256"
 run0 -u testuser machinectl --user remove .oci-sha256:"$OCILAYER_SHA256"
 
 run0 -u testuser importctl -m --user pull-oci localfile/ocidocker:latest
@@ -192,7 +220,7 @@ run0 -u testuser systemd-nspawn -q --pipe -M ocidocker | grep luftikus >/dev/nul
 run0 -u testuser machinectl --user remove ocibasic
 run0 -u testuser machinectl --user remove ocilayer
 run0 -u testuser machinectl --user remove ocidocker
-run0 -u testuser machinectl --user remove .oci-sha256:"$OCIBASIC_SHA256"
-run0 -u testuser machinectl --user remove .oci-sha256:"$OCILAYER_SHA256"
+run0 -u testuser machinectl --user remove .oci-v2-sha256:"$OCIBASIC_SHA256"
+run0 -u testuser machinectl --user remove .oci-v2-sha256:"$OCILAYER_SHA256"
 
 loginctl disable-linger testuser

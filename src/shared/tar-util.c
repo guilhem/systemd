@@ -7,6 +7,7 @@
 #if HAVE_LIBARCHIVE
 #include <sys/mount.h>
 #include <sys/sysmacros.h>
+#include <sys/xattr.h>
 
 #include "acl-util.h"
 #include "alloc-util.h"
@@ -302,7 +303,8 @@ static int overlayfs_fsetfattr(
                 const char *path,  /* purely decorative, for log purposes */
                 int fd,
                 const char *name,  /* xattr key name */
-                const char *value  /* xattr value */) {
+                const char *value, /* xattr value */
+                int flags) {
         int r;
 
         assert(fd >= 0);
@@ -319,7 +321,9 @@ static int overlayfs_fsetfattr(
         if (!n)
                 return log_oom();
 
-        r = xsetxattr(fd, /* path= */ NULL, AT_EMPTY_PATH, n, value);
+        r = xsetxattr_full(fd, /* path= */ NULL, AT_EMPTY_PATH, n, value, SIZE_MAX, flags);
+        if (flags == XATTR_CREATE && r == -EEXIST)
+                return 0;
         if (r < 0)
                 return log_error_errno(r, "Failed to set '%s' xattr on file '%s': %m", n, path);
 
@@ -327,8 +331,6 @@ static int overlayfs_fsetfattr(
 }
 
 static int archive_unpack_whiteout(
-                struct archive *a,
-                struct archive_entry *entry,
                 int parent_fd,
                 const char *parent_path,      /* Full path of 'parent_fd', purely decorative for log purposes */
                 const char *filename,         /* Just the filename we are supposed to whiteout */
@@ -336,12 +338,24 @@ static int archive_unpack_whiteout(
 
         int r;
 
-        assert(a);
-        assert(entry);
         assert(parent_fd >= 0);
         assert(parent_path);
         assert(filename);
         assert(path);
+
+        _cleanup_close_ int existing_fd = xopenat(parent_fd, filename, O_PATH|O_NOFOLLOW);
+        if (existing_fd >= 0) {
+                /* A whiteout only hides lower layers. If the directory is recreated in this layer, it must
+                 * hide the children of the lower directory without removing any new entries. */
+                struct stat st;
+                if (fstat(existing_fd, &st) < 0)
+                        return log_error_errno(errno, "Failed to stat whiteout target for '%s': %m", path);
+                if (S_ISDIR(st.st_mode))
+                        return overlayfs_fsetfattr(path, existing_fd, "opaque", "y", /* flags= */ 0);
+                return 0;
+        }
+        if (existing_fd != -ENOENT)
+                return log_error_errno(existing_fd, "Failed to open whiteout target for '%s': %m", path);
 
         _cleanup_free_ char *tmp = NULL;
         _cleanup_close_ int fd = open_tmpfile_linkable_at(parent_fd, filename, O_WRONLY, &tmp);
@@ -350,37 +364,35 @@ static int archive_unpack_whiteout(
 
         CLEANUP_TMPFILE_AT(parent_fd, tmp);
 
-        r = overlayfs_fsetfattr(path, fd, "whiteout", "y");
+        r = overlayfs_fsetfattr(path, fd, "whiteout", "y", /* flags= */ 0);
         if (r < 0)
                 return r;
 
-        /* As per https://docs.kernel.org/filesystems/overlayfs.html also mark the parent */
-        r = overlayfs_fsetfattr(parent_path, parent_fd, "opaque", "x");
+        /* Mark the parent as containing a whiteout without downgrading an opaque directory. */
+        r = overlayfs_fsetfattr(parent_path, parent_fd, "opaque", "x", XATTR_CREATE);
         if (r < 0)
                 return r;
 
-        r = link_tmpfile_at(fd, parent_fd, tmp, filename, LINK_TMPFILE_REPLACE);
+        r = link_tmpfile_at(fd, parent_fd, tmp, filename, /* flags= */ 0);
         if (r < 0)
-                return log_error_errno(r, "Failed to install regular file '%s': %m", path);
+                return log_error_errno(r, "Failed to install whiteout for '%s': %m", path);
 
         tmp = mfree(tmp); /* disarm CLEANUP_TMPFILE_AT */
-        return 0; /* we do not return an fd here, because this kills an inode, and doesn't synthesize one */
+        return 1; /* A synthetic whiteout file now occupies the target path. */
 }
 
-static int archive_unpack_opaque(
-                struct archive *a,
-                struct archive_entry *entry,
+static int archive_remove_synthetic_whiteout(
+                Set *whiteouts,
                 int parent_fd,
-                const char *parent_path) {
+                const char *filename,
+                const char *path) {
 
-        assert(a);
-        assert(entry);
-        assert(parent_fd >= 0);
-        assert(parent_path);
-
-        /* we do not return an fd here either */
-
-        return overlayfs_fsetfattr(parent_path, parent_fd, "opaque", "y");
+        _cleanup_free_ char *removed = set_remove(whiteouts, path);
+        if (!removed)
+                return 0;
+        if (unlinkat(parent_fd, filename, /* flags= */ 0) < 0)
+                return log_error_errno(errno, "Failed to replace whiteout at '%s': %m", path);
+        return 1;
 }
 
 static int archive_unpack_directory(
@@ -816,6 +828,7 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
         /* Paths of the device nodes we skipped because of TAR_SKIP_DEVICE_NODES, so that we can skip the
          * hardlinks to them, too. */
         _cleanup_set_free_ Set *skipped = NULL;
+        _cleanup_set_free_ Set *whiteouts = NULL;
 
         for (;;) {
                 struct archive_entry *entry = NULL;
@@ -926,6 +939,7 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
                         size_t n_xa = 0;
                         CLEANUP_ARRAY(xa, n_xa, xattr_free_array);
 
+                        bool recreated = false;
                         if (isempty(rest)) {
                                 /* This is the final node in the path, create it */
 
@@ -957,6 +971,11 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
                                                 continue;
                                         }
 
+                                        if (set_contains(whiteouts, skip_leading_slash(target)))
+                                                return log_error_errno(SYNTHETIC_ERRNO(EBADMSG),
+                                                                       "Hardlink '%s' refers to a whiteout target '%s', refusing.",
+                                                                       j, target);
+
                                         _cleanup_close_ int target_fd = -EBADF;
                                         r = chaseat(tree_fd, tree_fd, target,
                                                     CHASE_PROHIBIT_SYMLINKS|CHASE_NOFOLLOW,
@@ -975,6 +994,10 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
                                                 return log_error_errno(SYNTHETIC_ERRNO(EBADF),
                                                                        "Refusing to hardlink inode '%s' of type '%s': %m",
                                                                        target, inode_type_to_string(verify_st.st_mode));
+
+                                        r = archive_remove_synthetic_whiteout(whiteouts, parent_fd, e, j);
+                                        if (r < 0)
+                                                return r;
 
                                         if (linkat(target_fd, "", parent_fd, e, AT_EMPTY_PATH) < 0) {
                                                 if (errno != ENOENT)
@@ -1026,7 +1049,8 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
                                 case S_IFREG:
                                         if (FLAGS_SET(flags, TAR_OCI_WHITEOUTS)) {
                                                 if (streq(e, ".wh..wh..opq")) {
-                                                        r = archive_unpack_opaque(a, entry, parent_fd, empty_to_root(parent_path));
+                                                        r = overlayfs_fsetfattr(empty_to_root(parent_path), parent_fd,
+                                                                                 "opaque", "y", /* flags= */ 0);
                                                         if (r < 0)
                                                                 return r;
 
@@ -1040,9 +1064,17 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
                                                                 return log_error_errno(SYNTHETIC_ERRNO(EBADMSG),
                                                                                        "Invalid whiteout file entry '%s', refusing.", e);
 
-                                                        r = archive_unpack_whiteout(a, entry, parent_fd, empty_to_root(parent_path), w, j);
+                                                        r = archive_unpack_whiteout(parent_fd, empty_to_root(parent_path), w, j);
                                                         if (r < 0)
                                                                 return r;
+                                                        if (r > 0) {
+                                                                char *target = parent_path ? path_join(parent_path, w) : strdup(w);
+                                                                if (!target)
+                                                                        return log_oom();
+                                                                r = set_ensure_consume(&whiteouts, &path_hash_ops_free, target);
+                                                                if (r < 0)
+                                                                        return log_oom();
+                                                        }
 
                                                         /* NB: this does not create an inode! */
                                                         break;
@@ -1055,6 +1087,11 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
                                         break;
 
                                 case S_IFDIR:
+                                        r = archive_remove_synthetic_whiteout(whiteouts, parent_fd, e, j);
+                                        if (r < 0)
+                                                return r;
+                                        recreated = r > 0;
+
                                         fd = archive_unpack_directory(a, entry, parent_fd, e, j, fflags);
                                         if (fd < 0)
                                                 return fd;
@@ -1099,6 +1136,11 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
                                 }
                         } else {
                                 /* This is some intermediary node in the path that we haven't opened yet. Create it with default attributes */
+                                r = archive_remove_synthetic_whiteout(whiteouts, parent_fd, e, j);
+                                if (r < 0)
+                                        return r;
+                                recreated = r > 0;
+
                                 fd = open_mkdir_at(parent_fd, e, /* flags= */ 0, 0700);
                                 if (fd < 0)
                                         return log_error_errno(fd, "Failed to create directory '%s': %m", j);
@@ -1113,6 +1155,13 @@ int tar_x(int input_fd, int tree_fd, TarFlags flags) {
                          * for example), due to permission problems this might create or that the mtime
                          * changes we do might still be affected by our changes. */
                         if (fd >= 0) {
+                                if (recreated) {
+                                        r = overlayfs_fsetfattr(j, fd, "opaque", "y", /* flags= */ 0);
+                                        if (r < 0)
+                                                return r;
+                                } else
+                                        free(set_remove(whiteouts, j));
+
                                 free(set_remove(skipped, j));
 
                                 open_inodes[n_open_inodes++] = (OpenInode) {

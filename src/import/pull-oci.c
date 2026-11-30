@@ -501,7 +501,7 @@ static int oci_pull_job_on_open_disk(PullJob *j) {
                         return log_error_errno(st->tree_fd, "Failed to open '%s': %m", st->temp_path);
         }
 
-        j->disk_fd = import_fork_tar_x(st->tree_fd, i->userns_fd, &st->tar_pid);
+        j->disk_fd = import_fork_tar_x(st->tree_fd, i->userns_fd, TAR_OCI_WHITEOUTS, &st->tar_pid);
         if (j->disk_fd < 0)
                 return j->disk_fd;
 
@@ -533,7 +533,9 @@ static int oci_layer_dirname_for_digest(struct iovec *iovec, char **ret) {
         if (!h)
                 return log_oom();
 
-        _cleanup_free_ char *fn = strjoin(".oci-", h);
+        /* The old .oci- cache kept OCI whiteouts as ordinary files. Existing mount stacks may still
+         * reference those directories, so import into a separate cache. */
+        _cleanup_free_ char *fn = strjoin(".oci-v2-", h);
         if (!fn)
                 return log_oom();
 

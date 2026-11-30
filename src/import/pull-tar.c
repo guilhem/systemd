@@ -656,7 +656,7 @@ static int tar_pull_job_on_open_disk_tar(PullJob *j) {
                         return log_error_errno(p->tree_fd, "Failed to open '%s': %m", where);
         }
 
-        j->disk_fd = import_fork_tar_x(p->tree_fd, p->userns_fd, &p->tar_pid);
+        j->disk_fd = import_fork_tar_x(p->tree_fd, p->userns_fd, /* flags= */ 0, &p->tar_pid);
         if (j->disk_fd < 0)
                 return j->disk_fd;
 
